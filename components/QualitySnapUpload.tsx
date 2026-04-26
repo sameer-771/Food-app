@@ -5,7 +5,7 @@ import { Camera, X, ShieldCheck, Upload, Loader2 } from 'lucide-react';
 
 import { verifyQualityPreviewInApi } from '../utils/storage';
 
-type LocalQualityStatus = 'good' | 'bad';
+type LocalQualityStatus = 'good' | 'warning' | 'bad';
 
 interface LocalQualityResult {
     status: LocalQualityStatus;
@@ -18,6 +18,29 @@ interface QualitySnapUploadProps {
     onImageUpload: (file: File) => void;
     onImageRemove: () => void;
 }
+
+const getQualityBadgeClass = (status: LocalQualityStatus | null): string => {
+    if (!status) {
+        return 'bg-ios-blue/10 border-ios-blue/20 text-ios-blue';
+    }
+    if (status === 'good') {
+        return 'bg-emerald-500/12 border-emerald-500/30 text-emerald-600 dark:text-emerald-400';
+    }
+    if (status === 'warning') {
+        return 'bg-amber-500/12 border-amber-500/30 text-amber-700 dark:text-amber-400';
+    }
+    return 'bg-red-500/12 border-red-500/30 text-red-600 dark:text-red-400';
+};
+
+const getQualityStatusLabel = (status: LocalQualityStatus): string => {
+    if (status === 'good') {
+        return 'Good Quality';
+    }
+    if (status === 'warning') {
+        return 'Questionable Quality';
+    }
+    return 'Bad Quality';
+};
 
 const QualitySnapUpload: React.FC<QualitySnapUploadProps> = ({ onImageUpload, onImageRemove }) => {
     const [preview, setPreview] = useState<string | null>(null);
@@ -39,7 +62,7 @@ const QualitySnapUpload: React.FC<QualitySnapUploadProps> = ({ onImageUpload, on
             const response = await verifyQualityPreviewInApi(file);
             const statusMap: Record<LocalQualityResult['freshness'], LocalQualityStatus> = {
                 Fresh: 'good',
-                Questionable: 'bad',
+                Questionable: 'warning',
                 Spoiled: 'bad',
             };
             setQualityResult({
@@ -57,7 +80,7 @@ const QualitySnapUpload: React.FC<QualitySnapUploadProps> = ({ onImageUpload, on
     }, [onImageUpload]);
 
     const handleFile = (file: File) => {
-        if (file && file.type.startsWith('image/')) {
+        if (file?.type.startsWith('image/')) {
             setPreviewImage(file);
         }
     };
@@ -78,11 +101,7 @@ const QualitySnapUpload: React.FC<QualitySnapUploadProps> = ({ onImageUpload, on
         if (fileInputRef.current) fileInputRef.current.value = '';
     };
 
-    const qualityBadgeClass = !qualityResult
-        ? 'bg-ios-blue/10 border-ios-blue/20 text-ios-blue'
-        : qualityResult.status === 'good'
-            ? 'bg-emerald-500/12 border-emerald-500/30 text-emerald-600 dark:text-emerald-400'
-            : 'bg-red-500/12 border-red-500/30 text-red-600 dark:text-red-400';
+    const qualityBadgeClass = getQualityBadgeClass(qualityResult?.status ?? null);
 
     return (
         <div className="space-y-3">
@@ -175,7 +194,7 @@ const QualitySnapUpload: React.FC<QualitySnapUploadProps> = ({ onImageUpload, on
                                     <div className="flex items-center gap-2.5">
                                         <ShieldCheck size={16} />
                                         <span className="text-[12px] font-black uppercase tracking-wide">
-                                            {qualityResult.status === 'good' ? 'Good Quality' : 'Bad Quality'}
+                                            {getQualityStatusLabel(qualityResult.status)}
                                         </span>
                                         <span className="ml-auto text-[10px] font-bold opacity-80">
                                             {(qualityResult.confidence * 100).toFixed(1)}%

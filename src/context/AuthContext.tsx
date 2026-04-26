@@ -1,27 +1,27 @@
 import React, { createContext, useContext, useEffect, useMemo, useState } from 'react';
-import { AuthChangeEvent, Session } from '@supabase/supabase-js';
 import { AppUser, UserRole } from '../../types';
-import { supabase } from '../utils/supabaseClient';
 
-const API_BASE_URL = (() => {
-  const runtimeWindow = globalThis.window;
-  if (runtimeWindow === undefined) {
-    return 'http://127.0.0.1:8000';
-  }
+interface LocalSession {
+  access_token: string;
+  user: {
+    id: string;
+    email: string;
+  };
+}
 
-  const fromEnv = (import.meta as ImportMeta & { env?: { VITE_API_BASE_URL?: string } }).env?.VITE_API_BASE_URL;
-  if (fromEnv) {
-    return fromEnv;
-  }
+interface StoredUserRecord extends AppUser {
+  password: string;
+  createdAt: string;
+}
 
-  const protocol = runtimeWindow.location.protocol;
-  const host = runtimeWindow.location.hostname || '127.0.0.1';
-  return `${protocol}//${host}:8000`;
-})();
+const AUTH_KEYS = {
+  USERS: 'sustain_offline_users',
+  SESSION: 'sustain_offline_session',
+};
 
 interface AuthContextValue {
   user: AppUser | null;
-  session: Session | null;
+  session: LocalSession | null;
   isAuthLoading: boolean;
   signIn: (email: string, password: string) => Promise<{ success: boolean; error?: string }>;
   signUp: (name: string, email: string, password: string, role: UserRole) => Promise<{ success: boolean; error?: string }>;
@@ -29,8 +29,6 @@ interface AuthContextValue {
 }
 
 const AuthContext = createContext<AuthContextValue | undefined>(undefined);
-
-const mapRole = (value: unknown): UserRole => (value === 'donor' ? 'donor' : 'receiver');
 
 const toFriendlyAuthError = (raw: string | undefined, fallback: string): string => {
   const message = (raw || '').toLowerCase();
@@ -54,104 +52,163 @@ const toFriendlyAuthError = (raw: string | undefined, fallback: string): string 
   return raw || fallback;
 };
 
-async function postJson<T>(path: string, payload: unknown): Promise<{ data?: T; error?: string; status: number }> {
-  try {
-    const response = await fetch(`${API_BASE_URL}${path}`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(payload),
-    });
+const isBrowser = (): boolean => globalThis.window !== undefined;
 
-    const body = await response.json().catch(() => ({}));
-    if (!response.ok) {
-      return { status: response.status, error: (body as { detail?: string }).detail || `Request failed (${response.status})` };
+const normalizeEmail = (value: string): string => value.trim().toLowerCase();
+
+const readStoredUsers = (): StoredUserRecord[] => {
+  if (!isBrowser()) {
+    return [];
+  }
+
+  try {
+    const raw = localStorage.getItem(AUTH_KEYS.USERS);
+    if (!raw) {
+      return [];
     }
 
-    return { status: response.status, data: body as T };
+    const parsed = JSON.parse(raw) as StoredUserRecord[];
+    if (!Array.isArray(parsed)) {
+      return [];
+    }
+
+    return parsed.filter((user) => (
+      typeof user?.id === 'string'
+      && typeof user?.name === 'string'
+      && typeof user?.email === 'string'
+      && typeof user?.password === 'string'
+      && (user.role === 'donor' || user.role === 'receiver')
+    ));
   } catch {
-    return { status: 0, error: 'Backend is not reachable. Please ensure API server is running.' };
+    return [];
   }
-}
+};
 
-const fetchProfile = async (userId: string, email: string | undefined): Promise<AppUser | null> => {
-  const { data, error } = await supabase
-    .from('profiles')
-    .select('id, username, email, role')
-    .eq('id', userId)
-    .single();
+const writeStoredUsers = (users: StoredUserRecord[]): void => {
+  if (!isBrowser()) {
+    return;
+  }
+  localStorage.setItem(AUTH_KEYS.USERS, JSON.stringify(users));
+};
 
-  if (error || !data) {
+const readStoredSession = (): LocalSession | null => {
+  if (!isBrowser()) {
     return null;
   }
 
-  return {
-    id: data.id,
-    name: data.username,
-    email: data.email || email || '',
-    role: mapRole(data.role),
-  };
+  try {
+    const raw = localStorage.getItem(AUTH_KEYS.SESSION);
+    if (!raw) {
+      return null;
+    }
+
+    const parsed = JSON.parse(raw) as LocalSession;
+    if (!parsed?.user?.id || !parsed.user.email || !parsed.access_token) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+};
+
+const writeStoredSession = (session: LocalSession | null): void => {
+  if (!isBrowser()) {
+    return;
+  }
+
+  if (!session) {
+    localStorage.removeItem(AUTH_KEYS.SESSION);
+    return;
+  }
+
+  localStorage.setItem(AUTH_KEYS.SESSION, JSON.stringify(session));
+};
+
+const toPublicUser = (record: StoredUserRecord): AppUser => ({
+  id: record.id,
+  name: record.name,
+  email: record.email,
+  role: record.role,
+});
+
+const buildSession = (user: AppUser): LocalSession => ({
+  access_token: `offline-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
+  user: {
+    id: user.id,
+    email: user.email,
+  },
+});
+
+const findUserByEmail = (users: StoredUserRecord[], email: string): StoredUserRecord | undefined => {
+  const normalized = normalizeEmail(email);
+  return users.find((user) => normalizeEmail(user.email) === normalized);
+};
+
+const findUserByEmailAndPassword = (users: StoredUserRecord[], email: string, password: string): StoredUserRecord | undefined => {
+  const normalized = normalizeEmail(email);
+  const exactPassword = password.trim();
+
+  return users.find((user) => (
+    normalizeEmail(user.email) === normalized
+    && user.password === exactPassword
+  ));
 };
 
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [session, setSession] = useState<Session | null>(null);
+  const [session, setSession] = useState<LocalSession | null>(null);
   const [user, setUser] = useState<AppUser | null>(null);
   const [isAuthLoading, setIsAuthLoading] = useState(true);
 
   useEffect(() => {
-    const loadSession = async () => {
-      const { data } = await supabase.auth.getSession();
-      const activeSession = data.session;
-      setSession(activeSession);
+    const users = readStoredUsers();
+    const activeSession = readStoredSession();
 
-      if (activeSession?.user) {
-        const profile = await fetchProfile(activeSession.user.id, activeSession.user.email);
-        setUser(profile);
-      } else {
-        setUser(null);
-      }
+    if (!activeSession) {
+      setSession(null);
+      setUser(null);
       setIsAuthLoading(false);
-    };
+      return;
+    }
 
-    void loadSession();
+    const matchedUser = users.find((entry) => entry.id === activeSession.user.id);
+    if (!matchedUser) {
+      writeStoredSession(null);
+      setSession(null);
+      setUser(null);
+      setIsAuthLoading(false);
+      return;
+    }
 
-    const { data: listener } = supabase.auth.onAuthStateChange((_event: AuthChangeEvent, nextSession: Session | null) => {
-      setSession(nextSession);
-      if (!nextSession?.user) {
-        setUser(null);
-        setIsAuthLoading(false);
-        return;
-      }
-
-      void fetchProfile(nextSession.user.id, nextSession.user.email).then((profile) => {
-        setUser(profile);
-        setIsAuthLoading(false);
-      });
-    });
-
-    return () => {
-      listener.subscription.unsubscribe();
-    };
+    setSession(activeSession);
+    setUser(toPublicUser(matchedUser));
+    setIsAuthLoading(false);
   }, []);
 
   const signIn = async (email: string, password: string): Promise<{ success: boolean; error?: string }> => {
-    const { data, error } = await supabase.auth.signInWithPassword({ email, password });
-    if (error || !data.user) {
-      return { success: false, error: toFriendlyAuthError(error?.message, 'Invalid email or password') };
+    const users = readStoredUsers();
+    const normalizedEmail = normalizeEmail(email);
+    const normalizedPassword = password.trim();
+
+    if (!normalizedEmail || !normalizedPassword) {
+      return { success: false, error: 'Please enter both email and password.' };
     }
 
-    let profile = await fetchProfile(data.user.id, data.user.email);
-    if (!profile) {
-      await postJson('/api/auth/login', { email, password });
-      profile = await fetchProfile(data.user.id, data.user.email);
+    const emailExists = findUserByEmail(users, normalizedEmail);
+    if (!emailExists) {
+      return { success: false, error: 'No account found for this email. Please sign up first.' };
     }
 
-    if (!profile) {
-      return { success: false, error: 'Account profile is missing. Please retry once.' };
+    const existingUser = findUserByEmailAndPassword(users, normalizedEmail, normalizedPassword);
+    if (!existingUser) {
+      return { success: false, error: toFriendlyAuthError('invalid email or password', 'Invalid email or password') };
     }
 
-    setUser(profile);
+    const nextUser = toPublicUser(existingUser);
+    const nextSession = buildSession(nextUser);
+    writeStoredSession(nextSession);
+    setSession(nextSession);
+    setUser(nextUser);
     return { success: true };
   };
 
@@ -161,26 +218,48 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     password: string,
     role: UserRole,
   ): Promise<{ success: boolean; error?: string }> => {
-    const registerResult = await postJson<{ id: string; name: string; email: string; role: UserRole }>('/api/auth/register', {
-      name,
-      email,
-      password,
-      role,
-    });
+    const trimmedName = name.trim();
+    const normalizedEmail = normalizeEmail(email);
+    const normalizedPassword = password.trim();
 
-    if (registerResult.error) {
-      const lowered = registerResult.error.toLowerCase();
-      if (lowered.includes('already')) {
-        return signIn(email, password);
-      }
-      return { success: false, error: toFriendlyAuthError(registerResult.error, 'Signup failed') };
+    if (!trimmedName || !normalizedEmail || !normalizedPassword) {
+      return { success: false, error: 'Please provide name, email, and password.' };
     }
 
-    return signIn(email, password);
+    if (normalizedPassword.length < 4) {
+      return { success: false, error: 'Password must be at least 4 characters.' };
+    }
+
+    const users = readStoredUsers();
+    const existingUser = findUserByEmail(users, normalizedEmail);
+    if (existingUser) {
+      return { success: false, error: 'Account already exists. Please sign in instead.' };
+    }
+
+    const created: StoredUserRecord = {
+      id: `user-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      name: trimmedName,
+      email: normalizedEmail,
+      role,
+      password: normalizedPassword,
+      createdAt: new Date().toISOString(),
+    };
+
+    const updatedUsers = [created, ...users];
+    writeStoredUsers(updatedUsers);
+
+    const publicUser = toPublicUser(created);
+    const nextSession = buildSession(publicUser);
+    writeStoredSession(nextSession);
+    setSession(nextSession);
+    setUser(publicUser);
+
+    return { success: true };
   };
 
   const signOut = async (): Promise<void> => {
-    await supabase.auth.signOut();
+    writeStoredSession(null);
+    setSession(null);
     setUser(null);
   };
 

@@ -168,10 +168,17 @@ interface DonorMapFlyToProps {
 const DonorMapFlyTo: React.FC<DonorMapFlyToProps> = ({ selectedLat, selectedLng }) => {
     const map = useMap();
 
+    // Fix grey tiles when container is first rendered
+    useEffect(() => {
+        const timer = setTimeout(() => map.invalidateSize(), 200);
+        return () => clearTimeout(timer);
+    }, [map]);
+
     useEffect(() => {
         if (selectedLat === null || selectedLng === null) {
             return;
         }
+        map.invalidateSize();
         map.flyTo([selectedLat, selectedLng], 15, { duration: 0.6 });
     }, [map, selectedLat, selectedLng]);
 
@@ -331,6 +338,30 @@ const DonorPage: React.FC<DonorPageProps> = ({ listings, currentUserEmail, curre
     useEffect(() => {
         void onRefresh?.();
     }, [onRefresh]);
+
+    // Auto-detect GPS on mount — pre-fill location like Google Maps
+    useEffect(() => {
+        let cancelled = false;
+        const autoDetect = async () => {
+            try {
+                const current = await getCurrentLocation();
+                if (cancelled || selectedLat !== null) return; // user already picked a spot
+                setSelectedLat(current.lat);
+                setSelectedLng(current.lng);
+                try {
+                    const addr = await reverseGeocode(current.lat, current.lng);
+                    if (!cancelled) setLocation(addr);
+                } catch {
+                    if (!cancelled) setLocation(`${current.lat.toFixed(5)}, ${current.lng.toFixed(5)}`);
+                }
+            } catch {
+                // GPS unavailable — no-op, user can still manually pick
+            }
+        };
+        void autoDetect();
+        return () => { cancelled = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, []);
 
     useEffect(() => {
         if (debounceRef.current) clearTimeout(debounceRef.current);

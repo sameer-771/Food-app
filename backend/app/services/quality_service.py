@@ -602,7 +602,8 @@ def _decide_freshness(
         return FRESHNESS_QUESTIONABLE, 0.46
 
     if model_food_context < 0.24 and combined_spoiled <= 0.35:
-        return FRESHNESS_FRESH, 0.58
+        # For low-context predictions, prefer a conservative uncertain result.
+        return FRESHNESS_QUESTIONABLE, 0.52
 
     spoilage_margin = combined_spoiled - combined_fresh
     freshness_margin = combined_fresh - combined_spoiled

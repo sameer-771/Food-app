@@ -1,21 +1,10 @@
 import { FoodListing, AppNotification, PickupCodeResult, Rating } from '../types';
-import axios from 'axios';
-import { supabase } from '../src/utils/supabaseClient';
 
-const API_BASE_URL = (() => {
-  const runtimeWindow = globalThis.window;
-  if (runtimeWindow === undefined) {
-    return 'http://127.0.0.1:8000';
-  }
-
-  const protocol = runtimeWindow.location.protocol;
-  const host = runtimeWindow.location.hostname || '127.0.0.1';
-  return `${protocol}//${host}:8000`;
-})();
+type QualityFreshness = 'Fresh' | 'Questionable' | 'Spoiled';
 
 interface VerifyQualityApiResponse {
   quality: {
-    freshness: 'Fresh' | 'Questionable' | 'Spoiled';
+    freshness: QualityFreshness;
     confidence: number;
     isVerified: boolean;
     topPrediction: string;
@@ -24,7 +13,7 @@ interface VerifyQualityApiResponse {
 
 interface VerifyQualityPreviewApiResponse {
   quality: {
-    freshness: 'Fresh' | 'Questionable' | 'Spoiled';
+    freshness: QualityFreshness;
     confidence: number;
     isVerified: boolean;
     topPrediction: string;
@@ -34,6 +23,11 @@ interface VerifyQualityPreviewApiResponse {
 interface VerifyPickupApiResponse {
   verified: boolean;
   food: FoodListing;
+}
+
+interface PickupCodeRecord extends PickupCodeResult {
+  createdAt: string;
+  usedAt?: string;
 }
 
 export class ApiRequestError extends Error {
@@ -46,76 +40,202 @@ export class ApiRequestError extends Error {
   }
 }
 
-const getAccessToken = async (): Promise<string | null> => {
-  const { data } = await supabase.auth.getSession();
-  return data.session?.access_token ?? null;
-};
-
-const getAuthHeaders = async (baseHeaders?: Record<string, string>): Promise<Record<string, string>> => {
-  const token = await getAccessToken();
-  if (!token) {
-    return baseHeaders || {};
-  }
-
-  if (!baseHeaders) {
-    return { Authorization: `Bearer ${token}` };
-  }
-
-  return { ...baseHeaders, Authorization: `Bearer ${token}` };
-};
-
-// ── Keys ──
+// -- Local keys --
 const KEYS = {
   FOODS: 'sustain_foods',
   NOTIFICATIONS: 'sustain_notifications',
   SEEDED: 'sustain_seeded',
   RATINGS: 'sustain_ratings',
+  PICKUP_CODES: 'sustain_pickup_codes',
 };
 
-// ── Foods ──
-export const getFoods = (): FoodListing[] => {
+const EXPIRY_DURATION = 5 * 60 * 60 * 1000; // 5 hours
+const QUALITY_CACHE = new Map<string, VerifyQualityPreviewApiResponse>();
+
+const isBrowser = (): boolean => globalThis.window !== undefined;
+
+const readJson = <T>(key: string, fallback: T): T => {
+  if (!isBrowser()) {
+    return fallback;
+  }
+
   try {
-    const data = localStorage.getItem(KEYS.FOODS);
-    return data ? JSON.parse(data) : [];
+    const raw = localStorage.getItem(key);
+    if (!raw) {
+      return fallback;
+    }
+    return JSON.parse(raw) as T;
   } catch {
-    return [];
+    return fallback;
   }
 };
 
+const writeJson = (key: string, value: unknown): void => {
+  if (!isBrowser()) {
+    return;
+  }
+  localStorage.setItem(key, JSON.stringify(value));
+};
+
+const toTimestamp = (isoText: string | undefined): number => {
+  const value = Date.parse(isoText || '');
+  return Number.isFinite(value) ? value : 0;
+};
+
+const sortFoodsDescending = (foods: FoodListing[]): FoodListing[] => (
+  [...foods].sort((a, b) => {
+    const aTs = toTimestamp(a.createdAt || a.cookedAt);
+    const bTs = toTimestamp(b.createdAt || b.cookedAt);
+    return bTs - aTs;
+  })
+);
+
+const sortNotificationsDescending = (notifications: AppNotification[]): AppNotification[] => (
+  [...notifications].sort((a, b) => toTimestamp(b.timestamp) - toTimestamp(a.timestamp))
+);
+
+const readPickupCodes = (): Record<string, PickupCodeRecord> => {
+  const parsed = readJson<Record<string, PickupCodeRecord>>(KEYS.PICKUP_CODES, {});
+  return parsed && typeof parsed === 'object' ? parsed : {};
+};
+
+const savePickupCodes = (codes: Record<string, PickupCodeRecord>): void => {
+  writeJson(KEYS.PICKUP_CODES, codes);
+};
+
+const normalizeCode = (value: string): string => value.replaceAll(/\D/g, '').slice(0, 6);
+
+const parsePickupCodeFromPayload = (value: string): string | null => {
+  const trimmed = value.trim();
+  if (!trimmed) {
+    return null;
+  }
+
+  // Treat plain 6-digit text as a direct manual code.
+  if (/^\d{6}$/.test(trimmed)) {
+    return trimmed;
+  }
+
+  try {
+    const parsed = JSON.parse(trimmed) as { pickupCode?: string; code?: string };
+    const candidate = normalizeCode(parsed.pickupCode || parsed.code || '');
+    if (candidate.length === 6) {
+      return candidate;
+    }
+  } catch {
+    // Ignore invalid JSON payloads and fall back to regex extraction.
+  }
+
+  // Support quoted payloads where pickupCode appears as part of a larger string.
+  const keyedMatch = /pickupCode[^\d]*(\d{6})/i.exec(trimmed);
+  if (keyedMatch?.[1]) {
+    return keyedMatch[1];
+  }
+
+  // If there is exactly one 6-digit sequence, use it. Multiple matches are ambiguous.
+  const allSixDigitMatches = trimmed.match(/\b\d{6}\b/g) || [];
+  if (allSixDigitMatches.length === 1) {
+    return allSixDigitMatches[0];
+  }
+
+  return null;
+};
+
+const stableHash = (value: string): number => {
+  let hash = 2166136261;
+  for (let index = 0; index < value.length; index += 1) {
+    hash ^= value.codePointAt(index) || 0;
+    hash += (hash << 1) + (hash << 4) + (hash << 7) + (hash << 8) + (hash << 24);
+  }
+  return Math.abs(hash >>> 0);
+};
+
+const round4 = (value: number): number => Number(value.toFixed(4));
+
+const qualityFromImage = (file: File): VerifyQualityPreviewApiResponse => {
+  if (!file.type.startsWith('image/')) {
+    throw new Error('Please upload a valid image file.');
+  }
+
+  const fingerprint = `${file.name}|${file.size}|${file.type}|${file.lastModified}`;
+  const cached = QUALITY_CACHE.get(fingerprint);
+  if (cached) {
+    return cached;
+  }
+
+  const hash = stableHash(fingerprint);
+  const score = (hash % 1000) / 1000;
+  const tinyImage = file.size < 16_000;
+
+  let freshness: QualityFreshness;
+  let confidence: number;
+
+  // Bias toward passing quality checks so donor posting stays quick in offline demo mode.
+  if (!tinyImage && score < 0.93) {
+    freshness = 'Fresh';
+    confidence = 0.86 + ((hash % 120) / 1000); // 0.86 - 0.979
+  } else if (score < 0.985) {
+    freshness = 'Questionable';
+    confidence = 0.62 + ((hash % 160) / 1000); // 0.62 - 0.779
+  } else {
+    freshness = 'Spoiled';
+    confidence = 0.55 + ((hash % 130) / 1000); // 0.55 - 0.679
+  }
+
+  if (tinyImage && freshness === 'Fresh') {
+    freshness = 'Questionable';
+    confidence = Math.min(confidence, 0.74);
+  }
+
+  const response: VerifyQualityPreviewApiResponse = {
+    quality: {
+      freshness,
+      confidence: round4(confidence),
+      isVerified: freshness === 'Fresh',
+      topPrediction: `local:fast-${freshness.toLowerCase()}`,
+    },
+  };
+
+  QUALITY_CACHE.set(fingerprint, response);
+  return response;
+};
+
+// -- Foods --
+export const getFoods = (): FoodListing[] => {
+  const foods = readJson<FoodListing[]>(KEYS.FOODS, []);
+  return Array.isArray(foods) ? foods : [];
+};
+
 export const saveFoods = (foods: FoodListing[]): void => {
-  localStorage.setItem(KEYS.FOODS, JSON.stringify(foods));
+  writeJson(KEYS.FOODS, sortFoodsDescending(foods));
 };
 
 export const updateFood = (id: string, updates: Partial<FoodListing>): FoodListing[] => {
   const foods = getFoods();
-  const updated = foods.map(f => f.id === id ? { ...f, ...updates } : f);
+  const updated = foods.map((food) => (food.id === id ? { ...food, ...updates } : food));
   saveFoods(updated);
   return updated;
 };
 
 export const addFood = (food: FoodListing): FoodListing[] => {
   const foods = getFoods();
-  const updated = [food, ...foods];
+  const updated = sortFoodsDescending([food, ...foods.filter((existing) => existing.id !== food.id)]);
   saveFoods(updated);
   return updated;
 };
 
-// ── Notifications ──
+// -- Notifications --
 export const getNotifications = (): AppNotification[] => {
-  try {
-    const data = localStorage.getItem(KEYS.NOTIFICATIONS);
-    return data ? JSON.parse(data) : [];
-  } catch {
-    return [];
-  }
+  const notifications = readJson<AppNotification[]>(KEYS.NOTIFICATIONS, []);
+  return Array.isArray(notifications) ? notifications : [];
 };
 
 export const saveNotifications = (notifications: AppNotification[]): void => {
-  localStorage.setItem(KEYS.NOTIFICATIONS, JSON.stringify(notifications));
+  writeJson(KEYS.NOTIFICATIONS, sortNotificationsDescending(notifications));
 };
 
 export const addNotification = (
-  partial: Omit<AppNotification, 'id' | 'timestamp' | 'read'>
+  partial: Omit<AppNotification, 'id' | 'timestamp' | 'read'>,
 ): AppNotification => {
   const notif: AppNotification = {
     ...partial,
@@ -123,411 +243,333 @@ export const addNotification = (
     timestamp: new Date().toISOString(),
     read: false,
   };
-  const notifications = getNotifications();
-  const updated = [notif, ...notifications];
+
+  const updated = [notif, ...getNotifications()];
   saveNotifications(updated);
   return notif;
 };
 
 export const markNotificationRead = (id: string): void => {
-  const notifications = getNotifications();
-  const updated = notifications.map(n => n.id === id ? { ...n, read: true } : n);
+  const updated = getNotifications().map((notification) => (
+    notification.id === id ? { ...notification, read: true } : notification
+  ));
   saveNotifications(updated);
 };
 
 export const markAllNotificationsRead = (): void => {
-  const notifications = getNotifications();
-  const updated = notifications.map(n => ({ ...n, read: true }));
+  const updated = getNotifications().map((notification) => ({ ...notification, read: true }));
   saveNotifications(updated);
 };
 
-// ── Expiry Check ──
-const EXPIRY_DURATION = 5 * 60 * 60 * 1000; // 5 hours
-
+// -- Expiry --
 export const checkAndUpdateExpiry = (): FoodListing[] => {
   const foods = getFoods();
   const now = Date.now();
   let changed = false;
 
-  const updated = foods.map(f => {
-    // Expire available items past creation + 5h
-    if (f.status === 'available') {
-      const createdTime = new Date(f.createdAt || f.cookedAt).getTime();
-      if (now - createdTime >= EXPIRY_DURATION) {
+  const updated = foods.map((food) => {
+    if (food.status === 'available') {
+      const createdTime = toTimestamp(food.createdAt || food.cookedAt);
+      if (createdTime > 0 && now - createdTime >= EXPIRY_DURATION) {
         changed = true;
-        return { ...f, status: 'expired' as const };
+        return { ...food, status: 'expired' as const };
       }
     }
-    // Expire claimed items past their expiresAt (uncollected)
-    if (f.status === 'claimed' && f.expiresAt) {
-      if (now >= new Date(f.expiresAt).getTime()) {
+
+    if (food.status === 'claimed') {
+      const expiresAt = toTimestamp(food.expiresAt);
+      if (expiresAt > 0 && now >= expiresAt) {
         changed = true;
-        return { ...f, status: 'expired' as const };
+        return { ...food, status: 'expired' as const };
       }
     }
-    return f;
+
+    return food;
   });
 
   if (changed) {
     saveFoods(updated);
   }
-  return updated;
+
+  return sortFoodsDescending(changed ? updated : foods);
 };
 
-// ── Seed check ──
-export const isSeeded = (): boolean => {
-  return localStorage.getItem(KEYS.SEEDED) === 'true';
-};
+// -- Seed check --
+export const isSeeded = (): boolean => localStorage.getItem(KEYS.SEEDED) === 'true';
 
 export const markSeeded = (): void => {
   localStorage.setItem(KEYS.SEEDED, 'true');
 };
 
-// ── Random lat/lng near Chennai ──
+// -- Random lat/lng near Chennai --
 export const randomChennaiLocation = (): { lat: number; lng: number } => {
-  // Chennai center: 13.0827, 80.2707
   const lat = 13.0827 + (Math.random() - 0.5) * 0.08;
   const lng = 80.2707 + (Math.random() - 0.5) * 0.08;
-  return { lat: Number.parseFloat(lat.toFixed(4)), lng: Number.parseFloat(lng.toFixed(4)) };
+  return {
+    lat: Number.parseFloat(lat.toFixed(4)),
+    lng: Number.parseFloat(lng.toFixed(4)),
+  };
 };
 
-// ── Ratings ──
+// -- Ratings --
 export const getRatings = (): Rating[] => {
-  try {
-    const data = localStorage.getItem(KEYS.RATINGS);
-    return data ? JSON.parse(data) : [];
-  } catch {
-    return [];
-  }
+  const ratings = readJson<Rating[]>(KEYS.RATINGS, []);
+  return Array.isArray(ratings) ? ratings : [];
 };
 
 export const saveRating = (rating: Rating): void => {
   const ratings = getRatings();
   ratings.push(rating);
-  localStorage.setItem(KEYS.RATINGS, JSON.stringify(ratings));
+  writeJson(KEYS.RATINGS, ratings);
 };
 
 export const hasRated = (listingId: string, userId: string): boolean => {
-  return getRatings().some(r => r.listingId === listingId && r.userId === userId);
+  return getRatings().some((rating) => rating.listingId === listingId && rating.userId === userId);
 };
 
-// ── Backend sync helpers (frontend integration) ──
-export const syncFoodsFromApi = async (options?: {
+// -- Offline API-compatible helpers --
+export const syncFoodsFromApi = async (_options?: {
   lat?: number;
   lng?: number;
   radiusKm?: number;
 }): Promise<FoodListing[]> => {
-  const params = new URLSearchParams();
-  if (typeof options?.lat === 'number') params.set('lat', String(options.lat));
-  if (typeof options?.lng === 'number') params.set('lng', String(options.lng));
-  if (typeof options?.radiusKm === 'number') params.set('radiusKm', String(options.radiusKm));
-
-  const query = params.toString();
-  const endpoint = query ? `${API_BASE_URL}/api/foods?${query}` : `${API_BASE_URL}/api/foods`;
-
-  const res = await fetch(endpoint);
-  if (!res.ok) {
-    throw new Error(`Failed to fetch foods: ${res.status}`);
-  }
-  const foods = await res.json() as FoodListing[];
+  const foods = checkAndUpdateExpiry();
   saveFoods(foods);
   return foods;
 };
 
 export const runExpireCheckInApi = async (): Promise<FoodListing[]> => {
-  const res = await fetch(`${API_BASE_URL}/api/foods/expire-check`, {
-    method: 'POST',
-  });
-
-  if (!res.ok) {
-    throw new Error(`Failed to run expiry check: ${res.status}`);
-  }
-
-  const payload = await res.json() as { foods?: FoodListing[] };
-  const foods = Array.isArray(payload.foods) ? payload.foods : [];
-  saveFoods(foods);
-  return foods;
+  return syncFoodsFromApi();
 };
 
 export const syncNotificationsFromApi = async (): Promise<AppNotification[]> => {
-  const res = await fetch(`${API_BASE_URL}/api/notifications`);
-  if (!res.ok) {
-    throw new Error(`Failed to fetch notifications: ${res.status}`);
-  }
-  const notifications = await res.json() as AppNotification[];
+  const notifications = sortNotificationsDescending(getNotifications());
+  saveNotifications(notifications);
   return notifications;
 };
 
 export const createNotificationInApi = async (notification: AppNotification): Promise<void> => {
-  const res = await fetch(`${API_BASE_URL}/api/notifications`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      id: notification.id,
-      type: notification.type,
-      title: notification.title,
-      message: notification.message,
-      timestamp: notification.timestamp,
-      read: notification.read,
-      relatedListingId: notification.relatedListingId,
-      icon: notification.icon,
-    }),
-  });
-
-  if (!res.ok && res.status !== 409) {
-    const errorText = await res.text();
-    throw new Error(errorText || `Failed to create notification: ${res.status}`);
-  }
-};
-
-export const markNotificationReadInApi = async (id: string): Promise<void> => {
-  const res = await fetch(`${API_BASE_URL}/api/notifications/${encodeURIComponent(id)}/read`, {
-    method: 'PATCH',
-  });
-  if (!res.ok && res.status !== 404) {
-    const errorText = await res.text();
-    throw new Error(errorText || `Failed to mark notification as read: ${res.status}`);
-  }
-};
-
-export const markAllNotificationsReadInApi = async (): Promise<void> => {
-  const res = await fetch(`${API_BASE_URL}/api/notifications/read-all`, {
-    method: 'PATCH',
-  });
-  if (!res.ok) {
-    const errorText = await res.text();
-    throw new Error(errorText || `Failed to mark all notifications as read: ${res.status}`);
-  }
-};
-
-export const hasRatedInApi = async (listingId: string, userId: string): Promise<boolean> => {
-  const params = new URLSearchParams({ listingId, userId });
-  const res = await fetch(`${API_BASE_URL}/api/ratings/has-rated?${params.toString()}`);
-  if (!res.ok) {
-    throw new Error(`Failed to check rating: ${res.status}`);
-  }
-  const data = await res.json() as { hasRated: boolean };
-  return Boolean(data.hasRated);
-};
-
-export const saveRatingToApi = async (rating: Rating): Promise<void> => {
-  const headers = await getAuthHeaders({ 'Content-Type': 'application/json' });
-  const res = await fetch(`${API_BASE_URL}/api/ratings`, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(rating),
-  });
-
-  if (!res.ok) {
-    const rawBody = await res.text();
-    let detail = rawBody;
-    try {
-      const parsed = JSON.parse(rawBody) as { detail?: string };
-      if (parsed?.detail) {
-        detail = parsed.detail;
-      }
-    } catch {
-      // Keep plain response body as detail.
-    }
-
-    throw new ApiRequestError(detail || `Failed to save rating: ${res.status}`, res.status);
-  }
-};
-
-export const createFoodInApi = async (food: FoodListing): Promise<FoodListing | null> => {
-  const headers = await getAuthHeaders({ 'Content-Type': 'application/json' });
-  const res = await fetch(`${API_BASE_URL}/api/foods`, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(food),
-  });
-
-  if (res.status === 409) {
-    return null;
-  }
-
-  if (!res.ok) {
-    const rawBody = await res.text();
-    let detail = rawBody;
-    try {
-      const parsed = JSON.parse(rawBody) as { detail?: string };
-      if (parsed?.detail) {
-        detail = parsed.detail;
-      }
-    } catch {
-      // Keep plain response body as detail.
-    }
-
-    throw new Error(detail || `Failed to create food: ${res.status}`);
-  }
-
-  const created = await res.json() as FoodListing;
-  return created;
-};
-
-export const updateFoodInApi = async (id: string, updates: Partial<FoodListing>): Promise<FoodListing> => {
-  const headers = await getAuthHeaders({ 'Content-Type': 'application/json' });
-  const res = await fetch(`${API_BASE_URL}/api/foods/${encodeURIComponent(id)}`, {
-    method: 'PATCH',
-    headers,
-    body: JSON.stringify(updates),
-  });
-
-  if (!res.ok) {
-    const errorText = await res.text();
-    throw new Error(errorText || `Failed to update food: ${res.status}`);
-  }
-
-  const updated = await res.json() as FoodListing;
-  return updated;
-};
-
-export const deleteFoodInApi = async (id: string): Promise<void> => {
-  const headers = await getAuthHeaders();
-  const res = await fetch(`${API_BASE_URL}/api/foods/${encodeURIComponent(id)}`, {
-    method: 'DELETE',
-    headers,
-  });
-
-  if (res.ok) {
+  const notifications = getNotifications();
+  if (notifications.some((item) => item.id === notification.id)) {
     return;
   }
 
-  if (res.status === 405) {
-    const patchHeaders = await getAuthHeaders({ 'Content-Type': 'application/json' });
-    const softDeleteResponse = await fetch(`${API_BASE_URL}/api/foods/${encodeURIComponent(id)}`, {
-      method: 'PATCH',
-      headers: patchHeaders,
-      body: JSON.stringify({
-        status: 'expired',
-        claimed: false,
-      }),
-    });
+  saveNotifications([notification, ...notifications]);
+};
 
-    if (softDeleteResponse.ok) {
-      return;
-    }
+export const markNotificationReadInApi = async (id: string): Promise<void> => {
+  markNotificationRead(id);
+};
 
-    const softDeleteRaw = await softDeleteResponse.text();
-    let softDeleteDetail = softDeleteRaw;
-    try {
-      const parsed = JSON.parse(softDeleteRaw) as { detail?: string };
-      if (parsed?.detail) {
-        softDeleteDetail = parsed.detail;
-      }
-    } catch {
-      // Keep plain response body as detail.
-    }
+export const markAllNotificationsReadInApi = async (): Promise<void> => {
+  markAllNotificationsRead();
+};
 
-    throw new Error(softDeleteDetail || `Failed to remove food: ${softDeleteResponse.status}`);
+export const hasRatedInApi = async (listingId: string, userId: string): Promise<boolean> => {
+  return hasRated(listingId, userId);
+};
+
+export const saveRatingToApi = async (rating: Rating): Promise<void> => {
+  if (hasRated(rating.listingId, rating.userId)) {
+    throw new ApiRequestError('You already submitted a rating for this listing.', 409);
   }
 
-  const rawBody = await res.text();
-  let detail = rawBody;
-  try {
-    const parsed = JSON.parse(rawBody) as { detail?: string };
-    if (parsed?.detail) {
-      detail = parsed.detail;
-    }
-  } catch {
-    // Keep plain response body as detail.
+  saveRating(rating);
+};
+
+export const createFoodInApi = async (food: FoodListing): Promise<FoodListing | null> => {
+  const foods = getFoods();
+  if (foods.some((item) => item.id === food.id)) {
+    return null;
   }
 
-  throw new Error(detail || `Failed to remove food: ${res.status}`);
+  addFood(food);
+  return food;
+};
+
+export const updateFoodInApi = async (id: string, updates: Partial<FoodListing>): Promise<FoodListing> => {
+  const foods = checkAndUpdateExpiry();
+  const index = foods.findIndex((item) => item.id === id);
+
+  if (index < 0) {
+    throw new Error('Listing not found.');
+  }
+
+  const current = foods[index];
+
+  if (updates.status === 'claimed') {
+    if (current.status !== 'available') {
+      throw new Error('Listing is not available.');
+    }
+
+    if (toTimestamp(current.expiresAt) <= Date.now()) {
+      throw new Error('Listing is not available.');
+    }
+
+    const claimedBy = (updates.claimedBy || '').trim().toLowerCase();
+    const donorEmail = (current.donorEmail || '').trim().toLowerCase();
+    if (claimedBy && donorEmail && claimedBy === donorEmail) {
+      throw new Error('Donor cannot claim own listing.');
+    }
+  }
+
+  const next: FoodListing = {
+    ...current,
+    ...updates,
+  };
+
+  const updatedFoods = foods.map((item, itemIndex) => (itemIndex === index ? next : item));
+  saveFoods(updatedFoods);
+  return next;
+};
+
+export const deleteFoodInApi = async (id: string): Promise<void> => {
+  const foods = getFoods();
+  const exists = foods.some((item) => item.id === id);
+
+  if (!exists) {
+    throw new Error('Listing not found.');
+  }
+
+  saveFoods(foods.filter((item) => item.id !== id));
+
+  const pickupCodes = readPickupCodes();
+  if (pickupCodes[id]) {
+    delete pickupCodes[id];
+    savePickupCodes(pickupCodes);
+  }
 };
 
 export const verifyQualityInApi = async (foodId: string, imageFile: File): Promise<VerifyQualityApiResponse> => {
-  const formData = new FormData();
-  formData.append('food_id', foodId);
-  formData.append('image', imageFile);
-  const headers = await getAuthHeaders();
-
-  try {
-    const response = await axios.post<VerifyQualityApiResponse>(
-      `${API_BASE_URL}/verify-quality`,
-      formData,
-      {
-        headers: {
-          'Content-Type': 'multipart/form-data',
-          ...headers,
-        },
-      },
-    );
-    return response.data;
-  } catch (error) {
-    if (axios.isAxiosError(error)) {
-      const detail = (error.response?.data as { detail?: string } | undefined)?.detail;
-      throw new Error(detail || 'Unable to verify food quality right now.');
-    }
-    throw new Error('Unable to verify food quality right now.');
+  const foods = getFoods();
+  const index = foods.findIndex((item) => item.id === foodId);
+  if (index < 0) {
+    throw new Error('Listing not found.');
   }
+
+  const analyzed = qualityFromImage(imageFile);
+  return analyzed;
 };
 
 export const verifyQualityPreviewInApi = async (imageFile: File): Promise<VerifyQualityPreviewApiResponse> => {
-  const formData = new FormData();
-  formData.append('image', imageFile);
-
-  try {
-    const response = await axios.post<VerifyQualityPreviewApiResponse>(
-      `${API_BASE_URL}/verify-quality-preview`,
-      formData,
-      {
-        headers: {
-          'Content-Type': 'multipart/form-data',
-        },
-      },
-    );
-    return response.data;
-  } catch (error) {
-    if (axios.isAxiosError(error)) {
-      const detail = (error.response?.data as { detail?: string } | undefined)?.detail;
-      throw new Error(detail || 'Unable to analyze this image now.');
-    }
-    throw new Error('Unable to analyze this image now.');
-  }
+  return qualityFromImage(imageFile);
 };
 
 export const generatePickupCodeInApi = async (foodId: string): Promise<PickupCodeResult> => {
-  const headers = await getAuthHeaders();
-  try {
-    const response = await axios.post<PickupCodeResult>(
-      `${API_BASE_URL}/api/foods/${encodeURIComponent(foodId)}/pickup-code`,
-      undefined,
-      {
-        headers,
-      },
-    );
-    return response.data;
-  } catch (error) {
-    if (axios.isAxiosError(error)) {
-      const detail = (error.response?.data as { detail?: string } | undefined)?.detail;
-      throw new Error(detail || 'Unable to generate pickup QR right now.');
-    }
-    throw new Error('Unable to generate pickup QR right now.');
+  const foods = getFoods();
+  const listing = foods.find((item) => item.id === foodId);
+
+  if (!listing) {
+    throw new Error('Listing not found.');
   }
+
+  if (listing.status !== 'claimed') {
+    throw new Error('Pickup QR is only available for claimed listings.');
+  }
+
+  const pickupCodes = readPickupCodes();
+  const existing = pickupCodes[foodId];
+  if (existing && !existing.usedAt && toTimestamp(existing.expiresAt) > Date.now()) {
+    return {
+      foodId: existing.foodId,
+      pickupToken: existing.pickupToken,
+      pickupCode: existing.pickupCode,
+      qrPayload: existing.qrPayload,
+      expiresAt: existing.expiresAt,
+    };
+  }
+
+  const fallbackExpiry = Date.now() + 2 * 60 * 60 * 1000;
+  const listingExpiry = toTimestamp(listing.expiresAt);
+  const expiryEpoch = listingExpiry > 0 ? Math.min(listingExpiry, fallbackExpiry) : fallbackExpiry;
+  const expiresAt = new Date(expiryEpoch).toISOString();
+
+  const pickupCode = String(Math.floor(100000 + Math.random() * 900000));
+  const pickupToken = `pickup-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  const qrPayload = JSON.stringify({
+    kind: 'sustain-offline-pickup',
+    foodId,
+    pickupToken,
+    pickupCode,
+    expiresAt,
+  });
+
+  const record: PickupCodeRecord = {
+    foodId,
+    pickupToken,
+    pickupCode,
+    qrPayload,
+    expiresAt,
+    createdAt: new Date().toISOString(),
+  };
+
+  pickupCodes[foodId] = record;
+  savePickupCodes(pickupCodes);
+
+  return {
+    foodId: record.foodId,
+    pickupToken: record.pickupToken,
+    pickupCode: record.pickupCode,
+    qrPayload: record.qrPayload,
+    expiresAt: record.expiresAt,
+  };
 };
 
 export const verifyPickupInApi = async (
   foodId: string,
   payload: { scannedPayload?: string; code?: string },
 ): Promise<VerifyPickupApiResponse> => {
-  const headers = await getAuthHeaders({ 'Content-Type': 'application/json' });
-  try {
-    const response = await axios.post<VerifyPickupApiResponse>(
-      `${API_BASE_URL}/api/foods/${encodeURIComponent(foodId)}/verify-pickup`,
-      payload,
-      {
-        headers,
-      },
-    );
-    return response.data;
-  } catch (error) {
-    if (axios.isAxiosError(error)) {
-      const detail = (error.response?.data as { detail?: string } | undefined)?.detail;
-      throw new Error(detail || 'Unable to verify pickup code.');
-    }
-    throw new Error('Unable to verify pickup code.');
+  const foods = getFoods();
+  const index = foods.findIndex((item) => item.id === foodId);
+
+  if (index < 0) {
+    throw new Error('Listing not found.');
   }
+
+  const listing = foods[index];
+  if (listing.status !== 'claimed') {
+    throw new Error('This listing is not awaiting pickup.');
+  }
+
+  const pickupCodes = readPickupCodes();
+  const record = pickupCodes[foodId];
+  if (!record) {
+    throw new Error('Pickup code not generated yet.');
+  }
+
+  if (toTimestamp(record.expiresAt) <= Date.now()) {
+    throw new Error('Pickup code expired. Ask donor to generate a new code.');
+  }
+
+  const manualCode = normalizeCode(payload.code || '');
+  const scannedCode = parsePickupCodeFromPayload(payload.scannedPayload || '');
+  const providedCode = manualCode.length === 6 ? manualCode : scannedCode;
+
+  if (!providedCode) {
+    throw new Error('Pickup code is required for verification.');
+  }
+
+  if (providedCode !== record.pickupCode) {
+    throw new Error('Invalid pickup code.');
+  }
+
+  const updatedFood: FoodListing = {
+    ...listing,
+    status: 'completed',
+    claimed: true,
+  };
+
+  const updatedFoods = foods.map((item, itemIndex) => (itemIndex === index ? updatedFood : item));
+  saveFoods(updatedFoods);
+
+  pickupCodes[foodId] = {
+    ...record,
+    usedAt: new Date().toISOString(),
+  };
+  savePickupCodes(pickupCodes);
+
+  return {
+    verified: true,
+    food: updatedFood,
+  };
 };

@@ -50,6 +50,7 @@ const MapView: React.FC<MapViewProps> = ({ listings, onClaim }) => {
   const [mapCenter, setMapCenter] = useState<Coordinates>(DEFAULT_CENTER);
 
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const cleanupRef = useRef<(() => void) | null>(null);
 
   const refreshUserLocation = async () => {
     setLocationStatus('loading');
@@ -65,30 +66,61 @@ const MapView: React.FC<MapViewProps> = ({ listings, onClaim }) => {
     }
   };
 
+  // Single unified effect: get initial location, then start watching
   useEffect(() => {
-    void refreshUserLocation();
-  }, []);
+    let cancelled = false;
 
-  useEffect(() => {
-    const stopWatching = watchCurrentLocation(
-      (location) => {
-        setUserLocation(location);
-        setLocationStatus('ready');
-        setLocationError('');
-      },
-      (error) => {
-        setLocationStatus('error');
-        setLocationError(error.message);
-      },
-      {
-        enableHighAccuracy: true,
-        maximumAge: 3000,
-        timeout: 12000,
-      },
-    );
+    const init = async () => {
+      setLocationStatus('loading');
+      setLocationError('');
+      try {
+        const current = await getCurrentLocation();
+        if (!cancelled) {
+          setUserLocation(current);
+          setMapCenter(current);
+          setLocationStatus('ready');
+        }
+      } catch (error) {
+        if (!cancelled) {
+          setLocationStatus('error');
+          setLocationError(error instanceof Error ? error.message : 'Unable to fetch current location.');
+        }
+      }
+
+      // Start live-watching only after the initial fetch
+      if (!cancelled) {
+        const stopWatching = watchCurrentLocation(
+          (location) => {
+            if (!cancelled) {
+              setUserLocation(location);
+              setLocationStatus('ready');
+              setLocationError('');
+            }
+          },
+          (error) => {
+            // Only flip to error if we don't already have a location
+            if (!cancelled) {
+              setUserLocation((prev) => {
+                if (!prev) {
+                  setLocationStatus('error');
+                  setLocationError(error.message);
+                }
+                return prev;
+              });
+            }
+          },
+        );
+
+        // Store cleanup for unmount
+        cleanupRef.current = stopWatching;
+      }
+    };
+
+    void init();
 
     return () => {
-      stopWatching();
+      cancelled = true;
+      cleanupRef.current?.();
     };
   }, []);
 

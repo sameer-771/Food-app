@@ -18,18 +18,46 @@ const QrScannerModal: React.FC<QrScannerModalProps> = ({ title, onClose, onVerif
   const [errorText, setErrorText] = useState<string | null>(null);
   const scannerRef = useRef<Html5Qrcode | null>(null);
 
+  // --- Refs for the camera callback (avoids stale closures) ---
+  const isVerifyingRef = useRef(false);
+  // Cooldown after a failed scan to prevent rapid re-scan loops that crash the UI
+  const scanCooldownRef = useRef(false);
+  // Track the last scanned payload to avoid re-scanning the same QR repeatedly
+  const lastScannedPayloadRef = useRef<string | null>(null);
+
   const scannerId = useMemo(() => `pickup-scanner-${Date.now()}`, []);
   const uploadScannerId = useMemo(() => `pickup-upload-scanner-${Date.now()}`, []);
 
+  useEffect(() => {
+    isVerifyingRef.current = isVerifying;
+  }, [isVerifying]);
+
   const verifyDecodedPayload = useCallback(async (decodedText: string) => {
+    // Prevent re-scanning the exact same QR that just failed
+    if (lastScannedPayloadRef.current === decodedText && scanCooldownRef.current) {
+      return;
+    }
+
     setIsVerifying(true);
     setErrorText(null);
+    lastScannedPayloadRef.current = decodedText;
+
     try {
       await onVerify({ scannedPayload: decodedText });
+      // Success — parent will unmount this modal
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Invalid QR code.';
       setErrorText(message);
       setIsVerifying(false);
+
+      // Cooldown: prevent re-scanning the same QR for 4 seconds after failure.
+      // Without this, the camera would immediately re-decode the same QR code
+      // at 10fps, flooding React with rapid state updates and causing a white screen.
+      scanCooldownRef.current = true;
+      setTimeout(() => {
+        scanCooldownRef.current = false;
+        lastScannedPayloadRef.current = null;
+      }, 4000);
     }
   }, [onVerify]);
 
@@ -47,6 +75,12 @@ const QrScannerModal: React.FC<QrScannerModalProps> = ({ title, onClose, onVerif
       // no-op
     }
   }, []);
+
+  const handleClose = useCallback(() => {
+    void stopActiveScanner().finally(() => {
+      onClose();
+    });
+  }, [onClose, stopActiveScanner]);
 
   useEffect(() => {
     if (mode !== 'camera') {
@@ -66,21 +100,24 @@ const QrScannerModal: React.FC<QrScannerModalProps> = ({ title, onClose, onVerif
         await html5QrCode.start(
           { facingMode: 'environment' },
           {
-            fps: 10,
+            fps: 5, // Reduced from 10 to 5fps — still fast enough, less CPU pressure
             qrbox: { width: 220, height: 220 },
             aspectRatio: 1,
           },
           async (decodedText) => {
-            if (!active || isVerifying) return;
+            // Guard: skip if component unmounted, already verifying, or in cooldown
+            if (!active || isVerifyingRef.current || scanCooldownRef.current) return;
             await verifyDecodedPayload(decodedText);
           },
           () => {
-            // no-op for scan errors
+            // no-op for scan errors (frames without a QR code)
           },
         );
       } catch {
-        setErrorText('Camera unavailable. Use image upload or 6-digit code below.');
-        setMode('choose');
+        if (active) {
+          setErrorText('Camera unavailable. Use image upload or 6-digit code below.');
+          setMode('choose');
+        }
       } finally {
         if (active) {
           setIsStarting(false);
@@ -103,7 +140,7 @@ const QrScannerModal: React.FC<QrScannerModalProps> = ({ title, onClose, onVerif
       }
       scannerRef.current = null;
     };
-  }, [mode, scannerId, isVerifying, verifyDecodedPayload]);
+  }, [mode, scannerId, verifyDecodedPayload]);
 
   const scanQrFromImageFile = async (file: File): Promise<string> => {
     const fileScanner = new Html5Qrcode(uploadScannerId);
@@ -147,6 +184,9 @@ const QrScannerModal: React.FC<QrScannerModalProps> = ({ title, onClose, onVerif
 
   const startCameraFlow = async () => {
     setErrorText(null);
+    // Reset cooldown when user explicitly restarts camera
+    scanCooldownRef.current = false;
+    lastScannedPayloadRef.current = null;
     await stopActiveScanner();
     setMode('camera');
   };
@@ -172,7 +212,7 @@ const QrScannerModal: React.FC<QrScannerModalProps> = ({ title, onClose, onVerif
       animate={{ opacity: 1 }}
       exit={{ opacity: 0 }}
       className="fixed inset-0 z-[230] flex items-end justify-center"
-      onClick={onClose}
+      onClick={handleClose}
     >
       <div className="absolute inset-0 bg-black/70" />
       <motion.div
@@ -186,7 +226,7 @@ const QrScannerModal: React.FC<QrScannerModalProps> = ({ title, onClose, onVerif
       >
         <div className="overflow-y-auto overscroll-contain px-5 pt-5 pb-8" style={{ maxHeight: '90dvh' }}>
         <button
-          onClick={onClose}
+          onClick={handleClose}
           className="absolute right-4 top-4 w-10 h-10 rounded-full bg-black/5 dark:bg-white/10 flex items-center justify-center"
         >
           <X size={16} />
@@ -252,7 +292,12 @@ const QrScannerModal: React.FC<QrScannerModalProps> = ({ title, onClose, onVerif
         )}
 
         {errorText && (
-          <p className="mt-3 text-sm font-semibold text-ios-systemRed">{errorText}</p>
+          <div className="mt-3 rounded-2xl bg-red-500/10 border border-red-500/20 p-3">
+            <p className="text-sm font-semibold text-ios-systemRed">{errorText}</p>
+            <p className="text-[11px] font-medium text-ios-systemGray mt-1">
+              Check the code and try again, or ask the donor to generate a new QR.
+            </p>
+          </div>
         )}
 
         {!errorText && !isVerifying && (
@@ -263,7 +308,7 @@ const QrScannerModal: React.FC<QrScannerModalProps> = ({ title, onClose, onVerif
         )}
 
         <button
-          onClick={onClose}
+          onClick={handleClose}
           className="w-full mt-4 h-12 rounded-2xl bg-black/5 dark:bg-white/10 text-ios-systemGray font-bold"
         >
           Cancel

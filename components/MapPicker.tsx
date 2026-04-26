@@ -1,48 +1,145 @@
 
-import React, { useState, useRef, useCallback } from 'react';
+import React, { useState, useCallback, useEffect, useRef } from 'react';
 import { motion } from 'framer-motion';
-import { MapPin, Navigation, LocateFixed } from 'lucide-react';
+import { MapPin, LocateFixed } from 'lucide-react';
+import { MapContainer, Marker, TileLayer, useMap, useMapEvents } from 'react-leaflet';
+import { getCurrentLocation, reverseGeocode } from '../utils/location';
+import { selectedLocationMarkerIcon, userLocationMarkerIcon } from '../utils/leaflet';
 
 interface MapPickerProps {
     onLocationSelect: (lat: number, lng: number, address: string) => void;
 }
 
-const MOCK_ADDRESSES = [
-    '123 Main St, Downtown',
-    '456 Oak Avenue, Westside',
-    '789 Elm Blvd, East Quarter',
-    '321 Pine Road, North Village',
-    '654 Cedar Lane, Riverside',
-];
+const DEFAULT_CENTER: [number, number] = [13.0827, 80.2707];
+
+/* Internal component: listens for map clicks and places a marker */
+const ClickHandler: React.FC<{
+    selectedPos: [number, number] | null;
+    onPick: (lat: number, lng: number) => void;
+}> = ({ selectedPos, onPick }) => {
+    useMapEvents({
+        click(event) {
+            onPick(event.latlng.lat, event.latlng.lng);
+        },
+    });
+
+    if (!selectedPos) return null;
+    return <Marker position={selectedPos} icon={selectedLocationMarkerIcon} />;
+};
+
+/* Internal component: fly map to a position */
+const FlyTo: React.FC<{ center: [number, number]; zoom?: number }> = ({ center, zoom = 16 }) => {
+    const map = useMap();
+    const prevRef = useRef<string>('');
+
+    // Fix grey tiles when container is first rendered
+    useEffect(() => {
+        const timer = setTimeout(() => map.invalidateSize(), 200);
+        return () => clearTimeout(timer);
+    }, [map]);
+
+    useEffect(() => {
+        const key = `${center[0].toFixed(6)},${center[1].toFixed(6)}`;
+        if (key !== prevRef.current) {
+            prevRef.current = key;
+            map.invalidateSize();
+            map.flyTo(center, zoom, { duration: 0.5 });
+        }
+    }, [map, center, zoom]);
+
+    return null;
+};
 
 const MapPicker: React.FC<MapPickerProps> = ({ onLocationSelect }) => {
-    const [pinPosition, setPinPosition] = useState({ x: 50, y: 45 }); // percentage
-    const [address, setAddress] = useState('Tap map to set pickup location');
-    const [isDragging, setIsDragging] = useState(false);
+    const [selectedPos, setSelectedPos] = useState<[number, number] | null>(null);
+    const [userPos, setUserPos] = useState<[number, number] | null>(null);
+    const [flyTarget, setFlyTarget] = useState<[number, number]>(DEFAULT_CENTER);
+    const [address, setAddress] = useState('Getting your location…');
     const [isLocating, setIsLocating] = useState(false);
-    const mapRef = useRef<HTMLDivElement>(null);
+    const initDone = useRef(false);
 
-    const handleMapClick = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
-        const rect = mapRef.current?.getBoundingClientRect();
-        if (!rect) return;
-        const x = ((e.clientX - rect.left) / rect.width) * 100;
-        const y = ((e.clientY - rect.top) / rect.height) * 100;
-        setPinPosition({ x: Math.max(5, Math.min(95, x)), y: Math.max(5, Math.min(95, y)) });
-        const randomAddr = MOCK_ADDRESSES[Math.floor(Math.random() * MOCK_ADDRESSES.length)];
-        setAddress(randomAddr);
-        onLocationSelect(40.7128 + (y - 50) * 0.001, -74.006 + (x - 50) * 0.001, randomAddr);
+    // On mount, immediately get user's real location and center the map there
+    useEffect(() => {
+        if (initDone.current) return;
+        initDone.current = true;
+
+        let cancelled = false;
+
+        const init = async () => {
+            try {
+                const loc = await getCurrentLocation();
+                if (cancelled) return;
+                const pos: [number, number] = [loc.lat, loc.lng];
+                setUserPos(pos);
+                setSelectedPos(pos);
+                setFlyTarget(pos);
+
+                // Reverse geocode for address
+                try {
+                    const addr = await reverseGeocode(loc.lat, loc.lng);
+                    if (cancelled) return;
+                    const shortAddr = addr.split(',').slice(0, 3).join(',').trim();
+                    setAddress(shortAddr || 'Your Current Location');
+                    onLocationSelect(loc.lat, loc.lng, shortAddr || 'Your Current Location');
+                } catch {
+                    if (!cancelled) {
+                        setAddress('Your Current Location');
+                        onLocationSelect(loc.lat, loc.lng, 'Your Current Location');
+                    }
+                }
+            } catch {
+                if (!cancelled) {
+                    setAddress('Tap map to set pickup location');
+                }
+            }
+        };
+
+        void init();
+        return () => { cancelled = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, []);
+
+    const handleMapPick = useCallback(async (lat: number, lng: number) => {
+        const pos: [number, number] = [lat, lng];
+        setSelectedPos(pos);
+        setFlyTarget(pos);
+
+        try {
+            const addr = await reverseGeocode(lat, lng);
+            const shortAddr = addr.split(',').slice(0, 3).join(',').trim();
+            setAddress(shortAddr || `${lat.toFixed(4)}, ${lng.toFixed(4)}`);
+            onLocationSelect(lat, lng, shortAddr || `${lat.toFixed(4)}, ${lng.toFixed(4)}`);
+        } catch {
+            const fallbackAddr = `${lat.toFixed(4)}, ${lng.toFixed(4)}`;
+            setAddress(fallbackAddr);
+            onLocationSelect(lat, lng, fallbackAddr);
+        }
     }, [onLocationSelect]);
 
-    const handleUseCurrentLocation = () => {
+    const handleUseCurrentLocation = useCallback(async () => {
         setIsLocating(true);
-        // Simulate geolocation
-        setTimeout(() => {
-            setPinPosition({ x: 50, y: 45 });
-            setAddress('Your Current Location');
-            onLocationSelect(40.7128, -74.006, 'Your Current Location');
+        try {
+            const loc = await getCurrentLocation();
+            const pos: [number, number] = [loc.lat, loc.lng];
+            setUserPos(pos);
+            setSelectedPos(pos);
+            setFlyTarget(pos);
+
+            try {
+                const addr = await reverseGeocode(loc.lat, loc.lng);
+                const shortAddr = addr.split(',').slice(0, 3).join(',').trim();
+                setAddress(shortAddr || 'Your Current Location');
+                onLocationSelect(loc.lat, loc.lng, shortAddr || 'Your Current Location');
+            } catch {
+                setAddress('Your Current Location');
+                onLocationSelect(loc.lat, loc.lng, 'Your Current Location');
+            }
+        } catch {
+            setAddress('Unable to get GPS — tap the map instead');
+        } finally {
             setIsLocating(false);
-        }, 1200);
-    };
+        }
+    }, [onLocationSelect]);
 
     return (
         <div className="space-y-3">
@@ -51,58 +148,29 @@ const MapPicker: React.FC<MapPickerProps> = ({ onLocationSelect }) => {
             </label>
 
             <div className="glass-panel rounded-[2rem] overflow-hidden shadow-lg shadow-black/5">
-                {/* Map Area */}
-                <div
-                    ref={mapRef}
-                    onClick={handleMapClick}
-                    className="relative w-full h-48 cursor-crosshair overflow-hidden select-none"
-                    style={{ touchAction: 'none' }}
-                >
-                    {/* Stylized Map Background */}
-                    <div className="absolute inset-0 bg-gradient-to-br from-blue-50 via-emerald-50/50 to-blue-50 dark:from-gray-900 dark:via-gray-800 dark:to-gray-900" />
-
-                    {/* Grid Pattern */}
-                    <div className="absolute inset-0 opacity-[0.08] bg-[radial-gradient(circle,#007AFF_0.5px,transparent_0.5px)] [background-size:16px_16px]" />
-
-                    {/* Roads */}
-                    <div className="absolute top-[30%] left-0 right-0 h-[1px] bg-ios-systemGray/20" />
-                    <div className="absolute top-[55%] left-0 right-0 h-[1px] bg-ios-systemGray/20" />
-                    <div className="absolute top-[75%] left-0 right-0 h-[1px] bg-ios-systemGray/15" />
-                    <div className="absolute left-[25%] top-0 bottom-0 w-[1px] bg-ios-systemGray/20" />
-                    <div className="absolute left-[60%] top-0 bottom-0 w-[1px] bg-ios-systemGray/20" />
-                    <div className="absolute left-[80%] top-0 bottom-0 w-[1px] bg-ios-systemGray/15" />
-
-                    {/* Area Blocks */}
-                    <div className="absolute top-[10%] left-[28%] w-[30%] h-[18%] rounded-lg bg-emerald-200/20 dark:bg-emerald-400/10 border border-emerald-300/20" />
-                    <div className="absolute top-[58%] left-[10%] w-[14%] h-[15%] rounded-lg bg-blue-200/30 dark:bg-blue-400/10 border border-blue-300/20" />
-                    <div className="absolute top-[35%] left-[65%] w-[20%] h-[20%] rounded-lg bg-amber-200/20 dark:bg-amber-400/10 border border-amber-300/20" />
-
-                    {/* Pin */}
-                    <motion.div
-                        animate={{
-                            left: `${pinPosition.x}%`,
-                            top: `${pinPosition.y}%`,
-                        }}
-                        transition={{ type: 'spring', stiffness: 300, damping: 25 }}
-                        className="absolute z-20 -translate-x-1/2 -translate-y-full"
+                {/* Real Leaflet Map */}
+                <div className="relative w-full h-48 overflow-hidden">
+                    <MapContainer
+                        center={flyTarget}
+                        zoom={16}
+                        className="h-full w-full relative z-0"
+                        scrollWheelZoom
+                        zoomControl={false}
                     >
-                        {/* Pin Shadow */}
-                        <div className="absolute bottom-0 left-1/2 -translate-x-1/2 w-4 h-1 bg-black/20 rounded-full blur-sm" />
-
-                        <motion.div
-                            animate={isDragging ? { scale: 1.2, y: -5 } : { scale: 1, y: 0 }}
-                        >
-                            <div className="relative">
-                                <div className="w-8 h-8 bg-gradient-to-b from-ios-systemRed to-red-600 rounded-full flex items-center justify-center shadow-lg ring-2 ring-white">
-                                    <div className="w-2.5 h-2.5 bg-white rounded-full" />
-                                </div>
-                                <div className="absolute -bottom-1.5 left-1/2 -translate-x-1/2 w-0 h-0 border-l-[6px] border-r-[6px] border-t-[8px] border-l-transparent border-r-transparent border-t-red-600" />
-                            </div>
-                        </motion.div>
-
-                        {/* Pulse Ring */}
-                        <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-12 h-12 rounded-full bg-ios-systemRed/20 animate-ping" />
-                    </motion.div>
+                        <TileLayer
+                            attribution='&copy; OpenStreetMap contributors'
+                            url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
+                        />
+                        <FlyTo center={flyTarget} zoom={16} />
+                        <ClickHandler
+                            selectedPos={selectedPos}
+                            onPick={(lat, lng) => { void handleMapPick(lat, lng); }}
+                        />
+                        {/* Show user's live position as a blue dot */}
+                        {userPos && (
+                            <Marker position={userPos} icon={userLocationMarkerIcon} />
+                        )}
+                    </MapContainer>
                 </div>
 
                 {/* Address Bar */}
@@ -119,7 +187,7 @@ const MapPicker: React.FC<MapPickerProps> = ({ onLocationSelect }) => {
 
                     <motion.button
                         whileTap={{ scale: 0.9 }}
-                        onClick={handleUseCurrentLocation}
+                        onClick={() => void handleUseCurrentLocation()}
                         disabled={isLocating}
                         className="shrink-0 flex items-center gap-1.5 px-3 py-2 rounded-xl bg-ios-blue/10 text-ios-blue text-[11px] font-bold disabled:opacity-50"
                     >

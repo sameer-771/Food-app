@@ -64,6 +64,8 @@ const ReceiverPage: React.FC<ReceiverPageProps> = ({ listings, onClaim, onPickup
   const [claimingId, setClaimingId] = useState<string | null>(null);
   const [isRatingSubmitting, setIsRatingSubmitting] = useState(false);
 
+  const stopWatchRef = React.useRef<(() => void) | null>(null);
+
   const refreshCurrentLocation = useCallback(async () => {
     setLocationStatus('loading');
     setLocationError('');
@@ -77,30 +79,58 @@ const ReceiverPage: React.FC<ReceiverPageProps> = ({ listings, onClaim, onPickup
     }
   }, []);
 
+  // Single unified effect: get initial location, then start watching
   useEffect(() => {
-    refreshCurrentLocation();
-  }, [refreshCurrentLocation]);
+    let cancelled = false;
 
-  useEffect(() => {
-    const stopWatching = watchCurrentLocation(
-      (location) => {
-        setReceiverLocation(location);
-        setLocationStatus('ready');
-        setLocationError('');
-      },
-      (error) => {
-        setLocationStatus('error');
-        setLocationError(error.message);
-      },
-      {
-        enableHighAccuracy: true,
-        maximumAge: 3000,
-        timeout: 12000,
-      },
-    );
+    const init = async () => {
+      setLocationStatus('loading');
+      setLocationError('');
+
+      try {
+        const location = await getCurrentLocation();
+        if (!cancelled) {
+          setReceiverLocation(location);
+          setLocationStatus('ready');
+        }
+      } catch (error) {
+        if (!cancelled) {
+          setLocationStatus('error');
+          setLocationError(error instanceof Error ? error.message : 'Unable to fetch your location.');
+        }
+      }
+
+      // Start live-watching only after the initial fetch completes
+      if (!cancelled) {
+        stopWatchRef.current = watchCurrentLocation(
+          (location) => {
+            if (!cancelled) {
+              setReceiverLocation(location);
+              setLocationStatus('ready');
+              setLocationError('');
+            }
+          },
+          (error) => {
+            // Only flip to error if we don't already have a location
+            if (!cancelled) {
+              setReceiverLocation((prev) => {
+                if (!prev) {
+                  setLocationStatus('error');
+                  setLocationError(error.message);
+                }
+                return prev;
+              });
+            }
+          },
+        );
+      }
+    };
+
+    void init();
 
     return () => {
-      stopWatching();
+      cancelled = true;
+      stopWatchRef.current?.();
     };
   }, []);
 
@@ -218,15 +248,24 @@ const ReceiverPage: React.FC<ReceiverPageProps> = ({ listings, onClaim, onPickup
 
   const handleVerifyPickup = useCallback(async (payload: { scannedPayload?: string; code?: string }) => {
     if (!scannerListingId) return;
+    const targetListingId = scannerListingId;
 
-    await verifyPickupInApi(scannerListingId, payload);
-    onPickupConfirmed(scannerListingId);
+    try {
+      await verifyPickupInApi(targetListingId, payload);
+    } catch (error) {
+      // Re-throw so QrScannerModal can display the error text (e.g. "Invalid pickup code.")
+      // without crashing the app / causing a white screen.
+      throw error;
+    }
+
+    // Only run post-verification steps if verifyPickupInApi succeeded
+    onPickupConfirmed(targetListingId);
     setPickupListingId(null);
     setScannerListingId(null);
 
-    const alreadyRated = await hasRatedInApi(scannerListingId, currentUserId).catch(() => false);
+    const alreadyRated = await hasRatedInApi(targetListingId, currentUserId).catch(() => false);
     if (!alreadyRated) {
-      setTimeout(() => setRatingListingId(scannerListingId), 350);
+      setTimeout(() => setRatingListingId(targetListingId), 350);
     }
   }, [scannerListingId, onPickupConfirmed, currentUserId]);
 
